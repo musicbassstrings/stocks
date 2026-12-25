@@ -9,9 +9,10 @@ const META = {};
 (window.STOCK_LIST || []).forEach(r => { META[r[0]] = { t: r[0], tv: r[1], name: r[2], group: r[3], blurb: r[4], kind: r[5] || '' }; });
 const SECTORS = window.SECTORS || [...new Set((window.STOCK_LIST || []).map(r => r[3]))];
 const SECTOR_INFO = window.SECTOR_INFO || {};
-const COLORS = ['#0f7b5f', '#c2410c', '#1971c2', '#ae3ec9', '#b35c00', '#c2255c', '#2b7a3b', '#5f3dc4', '#0b7285', '#795548'];
+// Holding and player colors: no reds or oranges, so they never look like losses or bad grades.
+const COLORS = ['#0f7b5f', '#1971c2', '#9c36b5', '#0b7285', '#5f3dc4', '#795548', '#364fc7', '#862e9c', '#5c6f0a', '#1864ab'];
 const GHOST_COLOR = '#495057';
-const REFRESH_MS = 60000;
+const REFRESH_MS = 120000;   // the server's prices change at most every 2 minutes
 const REDUCED = window.matchMedia && matchMedia('(prefers-reduced-motion: reduce)').matches;
 
 /* ---------------- helpers ---------------- */
@@ -55,7 +56,9 @@ function initial(name) { return esc((String(name || '?').trim()[0] || '?').toUpp
 function parseDay(d) { const [y, m, dd] = d.split('-').map(Number); return new Date(y, m - 1, dd); }
 function fmtDay(d) { return parseDay(d).toLocaleDateString('en-US', { month: 'short', day: 'numeric' }); }
 function fmtLong(d) { return parseDay(d).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' }); }
-function todayNY() { return (S.data && S.data.today) || new Intl.DateTimeFormat('en-CA', { timeZone: 'America/New_York' }).format(new Date()); }
+// The server's date while its answer is fresh; otherwise this phone's clock (saved numbers may be days old).
+function todayNY() { return (fresh() && S.data.today) || new Intl.DateTimeFormat('en-CA', { timeZone: 'America/New_York' }).format(new Date()); }
+function fresh() { return !!(S.data && Date.now() - (S.data.receivedAt || 0) < 5 * 60000); }
 function daysBetween(a, b) { return Math.round((parseDay(b) - parseDay(a)) / 86400000); }
 function addDays(d, n) { const x = parseDay(d); x.setDate(x.getDate() + n); return x.getFullYear() + '-' + String(x.getMonth() + 1).padStart(2, '0') + '-' + String(x.getDate()).padStart(2, '0'); }
 function timeStr(ms) { return new Date(ms).toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' }); }
@@ -63,22 +66,34 @@ function timeStr(ms) { return new Date(ms).toLocaleTimeString('en-US', { hour: '
 function toast(msg, ms) {
   const t = $('#toast');
   t.textContent = msg;
+  t.classList.toggle('top', !$('#sheet-wrap').hidden);   // over a sheet, show it at the top so it doesn't cover the sheet's text
   t.classList.remove('show'); void t.offsetWidth; t.classList.add('show');
   clearTimeout(toast.h);
   toast.h = setTimeout(() => t.classList.remove('show'), ms || 3000);
 }
 
-// NYSE full-day holidays (same list as Code.gs; update yearly). Used only until the server answers.
+// NYSE full-day holidays and 1 pm early closes (same lists as Code.gs; update yearly). Used only until the server answers.
 const MARKET_HOLIDAYS = ['2026-01-01', '2026-01-19', '2026-02-16', '2026-04-03', '2026-05-25', '2026-06-19', '2026-07-03', '2026-09-07', '2026-11-26', '2026-12-25',
   '2027-01-01', '2027-01-18', '2027-02-15', '2027-03-26', '2027-05-31', '2027-06-18', '2027-07-05', '2027-09-06', '2027-11-25', '2027-12-24'];
-function marketOpen() {
-  if (S.data && typeof S.data.marketOpen === 'boolean' && Date.now() - (S.data.receivedAt || 0) < 5 * 60000) return S.data.marketOpen;
+const EARLY_CLOSES = ['2026-11-27', '2026-12-24', '2027-11-26'];
+const TRADE_FROM = 595;   // trades go through at once from 9:55 am Eastern (the game's prices are up to 20 minutes behind)
+// The market's state: open (9:30 to the close), trading (9:55 to the close), closeAt (minutes after midnight, Eastern).
+function market() {
+  if (fresh() && typeof S.data.marketOpen === 'boolean') {
+    const d = S.data;
+    return { open: d.marketOpen, trading: typeof d.tradingOpen === 'boolean' ? d.tradingOpen : d.marketOpen, day: d.tradingDay !== false, closeAt: d.closeAt || 960 };
+  }
   const p = {};
   new Intl.DateTimeFormat('en-US', { timeZone: 'America/New_York', weekday: 'short', hour: 'numeric', minute: 'numeric', hourCycle: 'h23' })
     .formatToParts(new Date()).forEach(x => { p[x.type] = x.value; });
-  const mins = (+p.hour) * 60 + (+p.minute);
-  return !['Sat', 'Sun'].includes(p.weekday) && !MARKET_HOLIDAYS.includes(todayNY()) && mins >= 570 && mins < 960;
+  const mins = (+p.hour % 24) * 60 + (+p.minute), day = todayNY();
+  const tday = !['Sat', 'Sun'].includes(p.weekday) && !MARKET_HOLIDAYS.includes(day);
+  const closeAt = EARLY_CLOSES.includes(day) ? 780 : 960;
+  const open = tday && mins >= 570 && mins < closeAt;
+  return { open, trading: open && mins >= TRADE_FROM, day: tday, closeAt };
 }
+function marketOpen() { return market().open; }
+function tradingOpen() { return market().trading; }
 
 /* ---------------- server (or preview) ---------------- */
 function fetchT(url, opts, ms) {
@@ -311,7 +326,8 @@ function analyze(t) {
       else if (ok(f.fcf) && f.fcf > 0) {
         const yrs = net / f.fcf;
         it.payoff = R(yrs <= 3 ? 'good' : yrs <= 6 ? 'ok' : 'bad', yrs > 50 ? '50+ years' : yrs.toFixed(1) + ' years', yrs <= 3 ? 'Comfortable' : yrs <= 6 ? 'Okay' : 'Slow', '(' + big(debt) + ' debt − ' + big(cashTot) + ' cash) ÷ ' + big(f.fcf) + ' free cash flow a year = ' + (yrs > 50 ? 'more than 50' : yrs.toFixed(1)) + ' years.' + (m.kind === 'utility' ? note : ''));
-      } else it.payoff = R('bad', 'Never', 'No spare cash', 'It owes ' + big(net) + ' more than its cash, and it has no free cash flow to pay it down.' + (m.kind === 'utility' ? note : ''));
+      } else if (ok(f.fcf)) it.payoff = R('bad', 'Never', 'No spare cash', 'It owes ' + big(net) + ' more than its cash, and it has no free cash flow to pay it down.' + (m.kind === 'utility' ? note : ''));
+      else it.payoff = na('Its latest filings don\'t report capital spending in the standard way, so free cash flow (and the payoff time) can\'t be worked out.');
     } else it.payoff = na();
     if (ok(f.curAssets) && ok(f.curLiab) && f.curLiab > 0) {
       const cr = f.curAssets / f.curLiab;
@@ -332,10 +348,15 @@ function analyze(t) {
   if (m.kind === 'utility' || m.kind === 'reit') {
     ['cash', 'payoff', 'current'].forEach(id => { if (it[id].r !== 'na') { it[id].r = 'info'; it[id].math += ' (Not counted in the grade: ' + (m.kind === 'utility' ? 'utilities' : 'REITs') + ' normally keep little cash and refinance their debt instead of paying it off.)'; } });
   }
+  if (m.kind === 'utility' && it.fcf.r !== 'na') { it.fcf.r = 'info'; it.fcf.math += ' (Not counted in the grade: utilities pay for new plants and power lines with borrowed money, so negative free cash flow is normal for them.)'; }
+  if (m.kind === 'reit' && it.roe.r !== 'na') { it.roe.r = 'info'; it.roe.math += ' (Not counted in the grade: depreciation on their buildings makes a REIT\'s profit, and so its ROE, look much weaker than the cash it brings in.)'; }
   const counts = { good: 0, ok: 0, bad: 0 };
   RATED.forEach(id => { if (counts[it[id].r] != null) counts[it[id].r]++; });
   const fund = m.kind !== 'fund' && Object.keys(f).length > 0;
-  return { m, q, f, it, counts, fund, grade: fund ? gradeOf(counts) : null, take: fund ? quickTake(it, bank) : null };
+  let grade = fund ? gradeOf(counts) : null, capped = false;
+  // Price is one measure out of nine, so a superb business at a sky-high price could still get an A. Cap it at B.
+  if (grade === 'A' && it.pe.r === 'bad') { grade = 'B'; capped = true; }
+  return { m, q, f, it, counts, fund, grade, capped, take: fund ? quickTake(it, bank) : null };
 }
 
 function gradeOf(c) {
@@ -366,16 +387,37 @@ function quickTake(it, bank) {
 const BADGES = [
   { id: 'first', icon: '🚀', name: 'First Trade', how: 'Make your first trade.' },
   { id: 'fund', icon: '🧺', name: 'Index Investor', how: 'Own an index fund (VOO or QQQ).' },
-  { id: 'div3', icon: '🧩', name: 'Diversified', how: 'Own stocks in 3 different sectors at once.' },
-  { id: 'div5', icon: '🌐', name: 'Well Rounded', how: 'Own stocks in 5 different sectors at once.' },
+  { id: 'div3', icon: '🧩', name: 'Diversified', how: 'Own stocks in 3 different sectors at once, each at least 5% of your total.' },
+  { id: 'div5', icon: '🌐', name: 'Well Rounded', how: 'Own stocks in 5 different sectors at once, each at least 5% of your total.' },
   { id: 'research', icon: '🔎', name: 'Researcher', how: 'Read the report cards of 15 different companies.' },
   { id: 'value', icon: '💎', name: 'Value Hunter', how: 'Buy a company graded A or B with a P/E under 20.' },
   { id: 'patient', icon: '🐢', name: 'Patient Investor', how: 'Hold a stock for 30 days.' },
   { id: 'dividend', icon: '💵', name: 'Dividend Collector', how: 'Collect $25 of dividends in one season.' },
-  { id: 'beat', icon: '🏁', name: 'Beat the Market', how: 'Be ahead of the S&P 500 after the first week of a season.' },
+  { id: 'beat', icon: '🏁', name: 'Beat the Market', how: 'After your first week, be ahead of the S&P 500 with at least half your money invested.' },
   { id: 'comeback', icon: '📈', name: 'Comeback', how: 'Get back above your starting money after being down 5% or more.' },
 ];
-function sectorsHeld(h) { return new Set(Object.keys(h || {}).map(t => (META[t] || {}).group).filter(g => g && g !== 'Funds')); }
+// Sectors a player owns (any amount), or with minShare, only sectors worth at least that share of the player's total.
+function sectorsHeld(h, minShare, total) {
+  const q = (S.data && S.data.quotes) || {}, val = {};
+  Object.keys(h || {}).forEach(t => {
+    const g = (META[t] || {}).group;
+    if (g && g !== 'Funds') val[g] = (val[g] || 0) + h[t].shares * ((q[t] || {}).price || 0);
+  });
+  return new Set(Object.keys(val).filter(g => !minShare || (total > 0 && val[g] >= minShare * total)));
+}
+// Share of a player's total that is invested (not cash).
+function investedShare(p) { const P = portfolio(p); return P.total > 0 ? P.inv / P.total : 0; }
+// The player against the S&P 500 ghost, both measured from the player's own first day (late joiners aren't
+// compared with gains the market made before they started).
+function vsMarket() {
+  const d = S.data, season = (d && d.season) || {}, me = d && (d.family || []).find(f => f.me);
+  if (!me || !ok(season.ghost)) return null;
+  const hist = (d.history || {})[userKey()] || [], ghostHist = (d.history || {})[season.ghostKey] || [];
+  const first = hist.length ? hist[0][0] : todayNY(), sc = startCash();
+  let g0 = sc;   // the ghost started the season with the same money
+  if (season.start && first > season.start) { const p = ghostHist.find(x => x[0] >= first); if (p) g0 = p[1]; }
+  return { mine: me.value / sc - 1, sp: season.ghost / g0 - 1, days: daysBetween(first, todayNY()), lateStart: first > (season.start || first) };
+}
 function earnedNow() {
   const d = S.data;
   if (!d || !d.me) return [];
@@ -383,15 +425,16 @@ function earnedNow() {
   const trades = me.trades || [];
   if (trades.some(x => x.side === 'buy') || Object.keys(h).length) out.push('first');
   if (h.VOO || h.QQQ) out.push('fund');
-  const secs = sectorsHeld(h).size;
+  const total = portfolio(me).total, secs = sectorsHeld(h, 0.05, total).size;
   if (secs >= 3) out.push('div3');
   if (secs >= 5) out.push('div5');
   if (Object.keys(uLS.get('viewed', {})).length >= 15) out.push('research');
   if (trades.some(x => x.side === 'buy' && x.note && /^[AB]$/.test(x.note.grade) && x.note.pe > 0 && x.note.pe < 20)) out.push('value');
   if (Object.values(h).some(x => x.since && daysBetween(x.since, today) >= 30)) out.push('patient');
   if ((me.extras && me.extras.div || 0) >= 25) out.push('dividend');
-  const myVal = (d.family || []).find(f => f.me), season = d.season || {};
-  if (myVal && ok(season.ghost) && season.start && daysBetween(season.start, today) >= 7 && myVal.value > season.ghost) out.push('beat');
+  const vs = vsMarket();
+  if (vs && vs.days >= 7 && investedShare(me) >= 0.5 && vs.mine > vs.sp) out.push('beat');
+  const myVal = (d.family || []).find(f => f.me);
   const hist = (d.history || {})[userKey()] || [], sc = startCash();
   if (myVal && hist.some(p => p[1] <= sc * 0.95) && myVal.value > sc) out.push('comeback');
   return out;
@@ -405,17 +448,35 @@ function checkBadges() {
   if (!show.length) return;
   show.forEach(id => { shown[id] = 1; });
   uLS.set('badgeShown', shown);
-  const b = BADGES.find(x => x.id === show[0]);
-  setTimeout(() => { celebrate('badge'); toast(b.icon + ' Badge earned: ' + b.name + (show.length > 1 ? ' (+' + (show.length - 1) + ' more)' : ''), 4500); }, 700);
+  const names = show.map(id => BADGES.find(x => x.id === id));
+  setTimeout(() => {
+    celebrate('badge');
+    // On a trade receipt the badge goes inside it, so a message doesn't cover the receipt.
+    const rc = $('.receipt');
+    if (rc && !$('#rbadges')) {
+      $('#rdone').insertAdjacentHTML('beforebegin', '<div id="rbadges" class="rbadges">' + names.map(b => '<div class="rbadge"><span aria-hidden="true">' + b.icon + '</span> Badge earned: <b>' + esc(b.name) + '</b></div>').join('') + '</div>');
+    } else toast(names[0].icon + ' Badge earned: ' + names[0].name + (names.length > 1 ? ' (+' + (names.length - 1) + ' more)' : ''), 4500);
+  }, 700);
   setTimeout(() => refresh(false), 1500);   // save it on the server
 }
 
 /* ---------------- sound and confetti ---------------- */
+// iPhones only allow sound from an audio context that was started during a tap, so start it on the first tap.
 let audio;
+function unlockAudio() {
+  try {
+    audio = audio || new (window.AudioContext || window.webkitAudioContext)();
+    if (audio.state === 'suspended') audio.resume();
+  } catch (e) { }
+}
+['touchend', 'click'].forEach(ev => document.addEventListener(ev, function first() {
+  if (S.sound) unlockAudio();
+  if (audio && audio.state === 'running') { document.removeEventListener('touchend', first, true); document.removeEventListener('click', first, true); }
+}, true));
 function beep(kind) {
   if (!S.sound) return;
   try {
-    audio = audio || new (window.AudioContext || window.webkitAudioContext)();
+    unlockAudio();
     const notes = { buy: [784, 1047], sell: [659, 523], badge: [523, 659, 784, 1047], queued: [587, 587] }[kind] || [880];
     notes.forEach((f, i) => {
       const o = audio.createOscillator(), g = audio.createGain(), t0 = audio.currentTime + i * 0.09;
@@ -430,7 +491,7 @@ function confetti() {
   const c = document.createElement('canvas');
   c.className = 'confetti'; c.width = innerWidth * 2; c.height = innerHeight * 2;
   document.body.appendChild(c);
-  const x = c.getContext('2d'), cols = ['#0f7b5f', '#f2b33d', '#1971c2', '#c2255c', '#2fb344', '#ae3ec9'];
+  const x = c.getContext('2d'), cols = ['#0f7b5f', '#f2b33d', '#1971c2', '#2fb344', '#9c36b5', '#ffd43b'];
   const parts = Array.from({ length: 140 }, () => ({ x: c.width / 2 + (Math.random() - 0.5) * 200, y: c.height * 0.35, vx: (Math.random() - 0.5) * 26, vy: -Math.random() * 30 - 8, s: 8 + Math.random() * 10, r: Math.random() * 6, c: cols[Math.floor(Math.random() * cols.length)] }));
   const t0 = performance.now();
   (function frame(t) {
@@ -489,7 +550,7 @@ function lineChart(series, o) {
 }
 
 /* TradingView embeds: free widgets TradingView offers for websites; their attribution link must stay. */
-function tvWidget(el, kind, cfg) {
+function tvWidget(el, kind, cfg, gfUrl) {
   el.innerHTML = '<div class="tradingview-widget-container"><div class="tradingview-widget-container__widget"></div>' +
     '<div class="tradingview-widget-copyright"><a href="https://www.tradingview.com/" rel="noopener nofollow" target="_blank"><span class="blue-text">Track all markets on TradingView</span></a></div></div>';
   const s = document.createElement('script');
@@ -497,13 +558,21 @@ function tvWidget(el, kind, cfg) {
   s.src = 'https://s3.tradingview.com/external-embedding/embed-widget-' + kind + '.js';
   s.async = true;
   s.textContent = JSON.stringify(cfg);
+  // Some school and work networks block TradingView: then say so instead of leaving a blank box.
+  const failed = () => {
+    if (!el.isConnected || el.querySelector('iframe')) return;
+    el.innerHTML = '<div class="tvfail"><p><b>The chart couldn\'t load.</b></p><p class="muted small">Some school or work networks block TradingView, which draws these charts. Try again on another network' +
+      (gfUrl ? ', or see the chart on <a target="_blank" rel="noopener" href="' + esc(gfUrl) + '">Google Finance</a>' : '') + '.</p></div>';
+  };
+  s.onerror = failed;
+  setTimeout(failed, 10000);
   el.firstChild.appendChild(s);
 }
 
 /* ---------------- views ---------------- */
 function render() {
   const app = $('#app');
-  if (!S.session) { app.innerHTML = loginView(); bindLogin(); return; }
+  if (!S.session) { app.innerHTML = loginView(); bindLogin(); markPressed(app); return; }
   if (S.view === 'stock' && S.stock) { renderStock(); return; }
   if (!$('#frame')) { app.innerHTML = frame(); $('#who').onclick = accountSheet; }
   $$('.tabs button').forEach(b => { const on = b.dataset.view === S.view; b.classList.toggle('on', on); if (on) b.setAttribute('aria-current', 'page'); else b.removeAttribute('aria-current'); });
@@ -513,6 +582,7 @@ function render() {
   else if (S.view === 'portfolio') v.innerHTML = portfolioView();
   else if (S.view === 'family') v.innerHTML = familyView();
   else if (S.view === 'learn') v.innerHTML = learnView();
+  markPressed(v);
 }
 
 function colorFor(name) {
@@ -569,7 +639,7 @@ function loginView() {
   return '<div class="login">' +
     '<img class="logo" src="icon-512.png" alt="">' +
     '<h1>Family Stock Game</h1>' +
-    '<p class="sub">Invest ' + money0(CFG.startCash || 10000) + ' of pretend money in real companies at real prices. Research them, build a portfolio, and try to beat the market.</p>' +
+    '<p class="sub">Invest ' + money0(CFG.startCash || 10000) + ' of pretend money in real companies at real prices. Research them, build a portfolio, and try to beat the market. No trading fees.</p>' +
     (LIVE ? '' : '<p class="pill warn">Preview mode: pretend prices, saved in this browser only (join code: preview)</p>') +
     '<div class="seg" id="lmode"><button type="button" data-m="in" class="' + (mode === 'in' ? 'on' : '') + '">Sign in</button><button type="button" data-m="new" class="' + (mode === 'new' ? 'on' : '') + '">New player</button></div>' +
     '<form id="lform" autocomplete="off">' +
@@ -599,12 +669,24 @@ function bindLogin() {
       S.view = 'market'; S.data = null;
       render();
       await refresh(true);
-      if (isNew) toast('Welcome, ' + res.name + '! Follow the Getting started steps.', 4000);
+      if (isNew) welcomeSheet(res.name);
     } catch (ex) {
       err.textContent = ex.name === 'AbortError' ? 'The server took too long. Try again.' : (ex.message || 'Something went wrong.');
       btn.disabled = false; btn.textContent = isNew ? 'Create my account' : 'Sign in';
     }
   };
+}
+
+// Shown once to a new player: the few rules worth knowing before the first trade.
+function welcomeSheet(name) {
+  openSheet('<div class="welcome"><h3>Welcome, ' + esc(name) + '!</h3><ul class="wlist">' +
+    '<li><span aria-hidden="true">💵</span><span>You have <b>' + money0(startCash()) + '</b> of pretend money to invest.</span></li>' +
+    '<li><span aria-hidden="true">🆓</span><span><b>No trading fees.</b> Buying and selling is free, like at many real brokers today, so trading costs you nothing but the price of the shares.</span></li>' +
+    '<li><span aria-hidden="true">⏱️</span><span>Prices are real, up to 20 minutes behind. Trades go through from 9:55 am to 4 pm Eastern on market days; orders placed at other times wait until then.</span></li>' +
+    '<li><span aria-hidden="true">🔒</span><span>Shares you buy can be sold starting the next trading day, and a stock you sell can be bought back the next trading day.</span></li>' +
+    '<li><span aria-hidden="true">🏁</span><span>Try to beat the S&P 500 and the rest of the family. Game rules are in Learn.</span></li>' +
+    '</ul><button class="primary" id="wgo">Let\'s go</button></div>', 'Welcome');
+  $('#wgo').onclick = closeSheet;
 }
 
 /* --- market --- */
@@ -626,30 +708,36 @@ function onboardHtml() {
   const steps = [
     ['Learn the four questions investors ask', !!uLS.get('learned', false), '<a href="#" data-go="learn">Open Learn</a>'],
     ['Open a company you know and read its quick take', Object.keys(uLS.get('viewed', {})).length > 0, ''],
-    ['Make your first trade (try $1,000)', (S.data.me.trades || []).length > 0 || Object.keys(h).length > 0 || (S.data.me.orders || []).length > 0, ''],
+    ['Make your first trade (try $1,000; trades are free)', (S.data.me.trades || []).length > 0 || Object.keys(h).length > 0 || (S.data.me.orders || []).length > 0, ''],
     ['Buy a company in a second sector', sectorsHeld(h).size >= 2, ''],
   ];
   const done = steps.filter(s => s[1]).length;
   if (done === steps.length) { uLS.set('onboardHide', true); return ''; }
-  return '<section class="card onboard"><div class="obhead"><h3>Getting started</h3><span class="muted small">' + done + ' of ' + steps.length + '</span></div>' +
+  // Compact: finished steps collapse into the progress count, and only the next step is shown in full.
+  const next = steps.find(s => !s[1]), rest = steps.filter(s => !s[1]).length - 1;
+  return '<section class="card onboard"><div class="obhead"><h3>Getting started <span class="muted small">' + done + ' of ' + steps.length + ' done</span></h3>' +
+    '<button class="link small" data-dismiss="1">Hide</button></div>' +
     '<div class="obbar"><i style="width:' + (done / steps.length * 100) + '%"></i></div>' +
-    steps.map(s => '<div class="obstep ' + (s[1] ? 'done' : '') + '"><span class="tick" aria-hidden="true">' + (s[1] ? '✓' : '') + '</span><span>' + s[0] + (s[2] && !s[1] ? ' · ' + s[2] : '') + '</span></div>').join('') +
-    '<button class="link small" data-dismiss="1">Hide this</button></section>';
+    '<div class="obstep"><span class="tick" aria-hidden="true"></span><span><b>Next:</b> ' + next[0] + (next[2] ? ' · ' + next[2] : '') + '</span></div>' +
+    (rest > 0 ? '<p class="muted small obrest">Then ' + steps.filter(s => !s[1]).slice(1).map(s => s[0].replace(/ \(.*\)$/, '').toLowerCase()).join('; ') + '.</p>' : '') +
+    '</section>';
 }
 function marketList() {
   if (!$('#mlist')) return;
   $('#onboard').innerHTML = onboardHtml();
-  const open = marketOpen();
+  const mk = market(), open = mk.open;
   const upd = S.data && S.data.receivedAt ? timeStr(S.data.receivedAt) : '';
   $('#mstatus').innerHTML = (S.data ? '' : '<span class="spin"></span> Loading prices… ') +
-    '<span class="dot ' + (open ? 'live' : '') + '"></span>' + (open ? 'Market open' : 'Market closed') +
-    ' · ' + (LIVE ? (open ? 'prices up to 20 min behind' : 'orders fill at the next open') : 'pretend prices') +
-    (upd ? '<br>' + (S.offline ? '<b class="down">Offline.</b> Numbers from ' : 'Updated ') + upd : '');
+    '<span class="dot ' + (open ? 'live' : '') + '"></span><span>' + (open ? 'Market open' : 'Market closed') +
+    ' · ' + (!open ? 'orders fill at the next open' : !mk.trading ? 'trades go through from 9:55 am Eastern' : LIVE ? 'prices up to 20 min behind' : 'pretend prices') +
+    (open && mk.closeAt < 960 ? ' · <b>closes at 1 pm Eastern today</b>' : '') +
+    (upd ? '<br>' + (S.offline ? '<b class="down">Offline.</b> Numbers from ' : 'Updated ') + upd : '') + '</span>';
   const held = (S.data && S.data.me && S.data.me.holdings) || {};
   const chips = ['All', 'Mine'].concat(SECTORS);
-  $('#mchips').innerHTML = chips.map(c => '<button class="chip ' + (S.filter === c ? 'on' : '') + '" data-chip="' + esc(c) + '">' + esc(c) + '</button>').join('');
+  $('#mchips').innerHTML = chips.map(c => '<button class="chip ' + (S.filter === c ? 'on' : '') + '" aria-pressed="' + (S.filter === c) + '" data-chip="' + esc(c) + '">' + esc(c) + '</button>').join('');
   $('#msector').textContent = SECTOR_INFO[S.filter] || '';
   $$('#msort button').forEach(b => b.classList.toggle('on', b.dataset.sort === S.sort));
+  markPressed($('#msort').parentNode);
   const s = S.search.trim().toLowerCase();
   let rows = tickers().map(t => analyze(t)).filter(a => {
     if (S.filter === 'Mine' && !held[a.m.t]) return false;
@@ -700,6 +788,7 @@ window.addEventListener('popstate', () => { if (S.view === 'stock') closeStock()
 function renderStock() {
   const t = S.stock, m = META[t] || { t, name: t, tv: t, group: '', blurb: '' };
   if (!$('#stock') || $('#stock').dataset.ticker !== t) {
+    const gfUrl = 'https://www.google.com/finance/quote/' + encodeURIComponent(t + ':' + gfExchange(m.tv));
     $('#app').innerHTML = '<div id="stock" data-ticker="' + esc(t) + '">' +
       '<header class="top"><button class="back" id="sback" aria-label="Back"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M15 5l-7 7 7 7"/></svg></button>' +
       '<div class="brand">' + esc(m.name) + '</div></header>' +
@@ -708,7 +797,7 @@ function renderStock() {
       '<div id="sown"></div><div id="scard"></div>' +
       '<section class="card"><h3>More numbers</h3><p class="muted">TradingView\'s full financial statements for ' + esc(m.name) + ': income statement, balance sheet, and cash flow, with history.</p>' +
       '<button class="secondary" id="smore">Show full financials</button><div id="tvfin"></div>' +
-      '<p class="links"><a target="_blank" rel="noopener" href="https://www.google.com/finance/quote/' + encodeURIComponent(t + ':' + gfExchange(m.tv)) + '">Google Finance</a> · ' +
+      '<p class="links"><a target="_blank" rel="noopener" href="' + gfUrl + '">Google Finance</a> · ' +
       '<a target="_blank" rel="noopener" href="https://www.sec.gov/edgar/search/#/q=' + encodeURIComponent(m.name.replace(/\s*\(.*\)/, '')) + '">SEC filings</a></p></section>' +
       '</main><div class="tradebar"><button class="buy" id="sbuy">Buy</button><button class="sell" id="ssell">Sell</button></div></div>';
     $('#sback').onclick = () => history.back();
@@ -717,7 +806,7 @@ function renderStock() {
     $('#smore').onclick = e => {
       e.target.remove();
       const box = $('#tvfin'); box.classList.add('tvfin');
-      tvWidget(box, 'financials', { isTransparent: false, largeChartUrl: '', displayMode: 'regular', width: '100%', height: 560, colorTheme: 'light', symbol: m.tv, locale: 'en' });
+      tvWidget(box, 'financials', { isTransparent: false, largeChartUrl: '', displayMode: 'regular', width: '100%', height: 560, colorTheme: 'light', symbol: m.tv, locale: 'en' }, gfUrl);
     };
     // Load the chart only when it scrolls into view (it is the heaviest part of the page).
     const chartCfg = {
@@ -729,9 +818,9 @@ function renderStock() {
     };
     const box = $('#tvchart');
     if ('IntersectionObserver' in window) {
-      const io = new IntersectionObserver(es => { if (es.some(x => x.isIntersecting)) { io.disconnect(); tvWidget(box, 'symbol-overview', chartCfg); } }, { rootMargin: '200px' });
+      const io = new IntersectionObserver(es => { if (es.some(x => x.isIntersecting)) { io.disconnect(); tvWidget(box, 'symbol-overview', chartCfg, gfUrl); } }, { rootMargin: '200px' });
       io.observe(box);
-    } else tvWidget(box, 'symbol-overview', chartCfg);
+    } else tvWidget(box, 'symbol-overview', chartCfg, gfUrl);
   }
   const a = analyze(t), q = a.q;
   $('#shead').innerHTML = '<div class="pricehead"><div><div class="tkline">' + esc(t) + ' · ' + esc(m.group) + '</div>' +
@@ -772,7 +861,8 @@ function reportCardHtml(a) {
   const c = a.counts, f = a.f;
   let html = '<section class="card"><h3>Report card</h3>' +
     '<div class="summary"><span class="sg">✓ ' + c.good + ' good</span><span class="so">~ ' + c.ok + ' okay</span><span class="sb">! ' + c.bad + ' watch out</span></div>' +
-    '<p class="muted small">Tap any line to see what it means and the actual math. These are rules of thumb: great companies break some of them, and a cheap stock can be cheap for a reason.</p>';
+    (a.capped ? '<p class="note">Grade capped at B: the business scores like an A, but the price is very high compared with its profits.</p>' : '') +
+    '<p class="muted small">Tap any line to see what it means and the actual math. <span class="badge info">Blue</span> tags are background facts and don\'t count toward the grade. These are rules of thumb: great companies break some of them, and a cheap stock can be cheap for a reason.</p>';
   CARD_GROUPS.forEach(g => {
     html += '<h4>' + esc(g.title) + '</h4>';
     g.ids.forEach(id => {
@@ -796,12 +886,16 @@ function reportCardHtml(a) {
 function openSheet(html, label) {
   $('#sheet').innerHTML = '<div class="grab"></div>' + html;
   $('#sheet').setAttribute('aria-label', label || 'Dialog');
-  $('#sheet-wrap').hidden = false;
-  requestAnimationFrame(() => $('#sheet-wrap').classList.add('show'));
+  const w = $('#sheet-wrap');
+  if (w.hidden) { w.hidden = false; void w.offsetWidth; }   // apply the hidden-state styles first, so the slide-up always animates
+  w.classList.add('show');
   $('#sheet-back').onclick = closeSheet;
   document.onkeydown = e => { if (e.key === 'Escape') closeSheet(); };
   setTimeout(() => { const f = $('#sheet button, #sheet input'); if (f) f.focus({ preventScroll: true }); }, 50);
+  markPressed($('#sheet'));
 }
+// Screen readers: say which button of each switch (Buy/Sell, Dollars/Shares, Season/This week) is chosen.
+function markPressed(root) { $$('.seg button', root).forEach(b => b.setAttribute('aria-pressed', b.classList.contains('on'))); }
 function closeSheet() {
   S.trade = null;
   const w = $('#sheet-wrap');
@@ -811,10 +905,12 @@ function closeSheet() {
   maybeReload();
 }
 
+// Shares that can be sold now. While trades are waiting for the next open, shares bought today count too:
+// by the time the order fills, they can be sold.
 function sellableNow(t) {
   const me = S.data.me, h = me.holdings[t];
   if (!h) return 0;
-  let s = h.shares - (h.bday === todayNY() ? h.bshares || 0 : 0);
+  let s = h.shares - (tradingOpen() && h.bday === todayNY() ? h.bshares || 0 : 0);
   (me.orders || []).forEach(o => { if (o.t === t && o.side === 'sell') s = o.all ? 0 : s - o.shares; });
   return Math.max(0, r6(s));
 }
@@ -825,7 +921,7 @@ function openTrade(t, side) {
   drawTrade();
 }
 function drawTrade() {
-  const T = S.trade, m = META[T.t], q = quote(T.t) || {}, open = marketOpen();
+  const T = S.trade, m = META[T.t], q = quote(T.t) || {}, mk = market(), open = mk.trading;
   const me = S.data.me, held = me.holdings[T.t], can = sellableNow(T.t);
   if (!open && T.side === 'buy') T.mode = 'usd';   // closed-market buys are in dollars
   const quick = T.side === 'buy'
@@ -834,7 +930,9 @@ function drawTrade() {
   const lockedNote = held && can < held.shares - 0.0000005 ? '<p class="note">You can sell ' + shareFmt(can) + ' of your ' + shareFmt(held.shares) + ' shares now. Shares bought today (or already in a waiting order) can be sold starting the next trading day.</p>' : '';
   openSheet('<div class="seg big" id="tside"><button data-s="buy" class="' + (T.side === 'buy' ? 'on buy' : '') + '">Buy</button><button data-s="sell" class="' + (T.side === 'sell' ? 'on sell' : '') + '"' + (held ? '' : ' disabled') + '>Sell</button></div>' +
     '<h3 class="tt">' + esc(m.name) + ' <small>' + esc(T.t) + ' · ' + money(q.price) + ' a share' + (q.at && LIVE ? ' (price from ' + timeStr(q.at) + ')' : '') + '</small></h3>' +
-    (open ? '' : '<p class="note closed">🌙 The market is closed. Your order will wait and fill at the next open (after 9:55 am Eastern), at that day\'s price. You can cancel it until then.</p>') +
+    (open ? '' : mk.open ? '<p class="note closed">⏰ The market just opened. The game\'s prices are up to 20 minutes behind, so trades go through from 9:55 am Eastern. Your order will wait until then and fill at that moment\'s price. You can cancel it before then.</p>'
+      : '<p class="note closed">🌙 The market is closed. Your order will wait and fill at the next open (after 9:55 am Eastern), at that day\'s price. You can cancel it until then.</p>') +
+    (T.side === 'buy' && soldToday(T.t) ? '<p class="note">You sold ' + esc(T.t) + ' today, so you can buy it again starting the next trading day. (The game\'s prices lag the real market, so selling and buying back the same day isn\'t allowed.)</p>' : '') +
     '<p class="muted small">' + (T.side === 'buy' ? 'Cash available: <b>' + money(me.cash) + '</b>' : 'You own <b>' + shareFmt(held ? held.shares : 0) + '</b> shares, worth ' + money(held ? held.shares * q.price : 0)) + '</p>' + (T.side === 'sell' ? lockedNote : '') +
     (open || T.side === 'sell' ? '<div class="seg small" id="tmode"><button data-m="usd" class="' + (T.mode === 'usd' ? 'on' : '') + '">Dollars</button><button data-m="sh" class="' + (T.mode === 'sh' ? 'on' : '') + '">Shares</button></div>' : '') +
     '<div class="amt"><span>' + (T.mode === 'usd' ? '$' : '') + '</span><input id="tamt" aria-label="Amount" inputmode="decimal" placeholder="0" value="' + esc(T.amount) + '"><span>' + (T.mode === 'sh' ? 'shares' : '') + '</span></div>' +
@@ -862,6 +960,8 @@ function drawTrade() {
   $('#tgo').onclick = submitTrade;
   tradePreview();
 }
+// Sold today while trades go through at once: buying it back waits until the next trading day.
+function soldToday(t) { const x = S.data.me.extras || {}; return tradingOpen() && !!x.sold && x.sold[t] === todayNY(); }
 function tradeNumbers() {
   const T = S.trade, q = quote(T.t) || {}, price = q.price || 0, amt = parseFloat(T.amount);
   if (!(amt > 0) || !price) return null;
@@ -871,23 +971,25 @@ function tradeNumbers() {
 function tradePreview() {
   const T = S.trade, n = tradeNumbers(), me = S.data.me, go = $('#tgo'), p = $('#tprev');
   if (!go || T.busy) return;
-  const open = marketOpen();
+  const open = tradingOpen();
+  const FEE = '<br><span class="fee">Trading fee: $0. Trades are free in this game.</span>';
   let msg = '', bad = !n;
   if (T.side === 'sell' && !(sellableNow(T.t) > 0)) msg = 'Nothing to sell right now: shares bought today (or already in a waiting order) unlock on the next trading day.';
+  else if (T.side === 'buy' && soldToday(T.t)) { msg = 'You can buy ' + esc(T.t) + ' again starting the next trading day.'; bad = true; }
   else if (n) {
     if (T.side === 'buy') {
       const cost = open ? n.total : n.dollars, left = me.cash - cost;
       bad = left < -0.005 || cost < 1;
       msg = cost < 1 ? 'The smallest trade is $1.' : left < -0.005 ? 'That is more cash than you have.' :
-        open ? shareFmt(n.shares) + ' shares × ' + money(n.price) + ' = <b>' + money(n.total) + '</b><br>Cash left: ' + money(left)
-          : 'About ' + shareFmt(n.shares) + ' shares at today\'s price. <b>' + money(cost) + '</b> is set aside now.<br>Cash left: ' + money(left);
+        (open ? shareFmt(n.shares) + ' shares × ' + money(n.price) + ' = <b>' + money(n.total) + '</b><br>Cash left: ' + money(left)
+          : 'About ' + shareFmt(n.shares) + ' shares at today\'s price. <b>' + money(cost) + '</b> is set aside now.<br>Cash left: ' + money(left)) + FEE;
     } else {
       const can = sellableNow(T.t), tooMany = n.shares > can + 0.0000005, tooSmall = n.total < 1 && !T.all;
       bad = tooMany || tooSmall || !(n.shares > 0);
       msg = !(can > 0) ? 'Nothing to sell right now: shares bought today unlock on the next trading day.' : tooMany ? 'You can sell up to ' + shareFmt(can) + ' shares now.' : tooSmall ? 'The smallest trade is $1. Tap All to sell everything.' :
-        shareFmt(n.shares) + ' shares × ' + money(n.price) + ' = <b>' + money(n.total) + '</b>' + (open ? '<br>Cash after: ' + money(me.cash + n.total) : '<br>(final amount depends on the opening price)');
+        shareFmt(n.shares) + ' shares × ' + money(n.price) + ' = <b>' + money(n.total) + '</b>' + (open ? '<br>Cash after: ' + money(me.cash + n.total) : '<br>(final amount depends on the price when it fills)') + FEE;
     }
-  }
+  } else msg = '<span class="fee">Trading fee: $0. Trades are free in this game.</span>';
   p.innerHTML = msg;
   go.disabled = bad;
   go.className = 'primary ' + T.side;
@@ -898,6 +1000,7 @@ async function submitTrade() {
   const T = S.trade, n = tradeNumbers();
   if (!n || T.busy) return;
   T.busy = true;
+  if (S.sound) unlockAudio();   // during the tap, so the receipt's sound may play on iPhones
   ++S.seq;   // ignore any price refresh already on its way
   const go = $('#tgo');
   go.disabled = true; go.textContent = 'Working…';
@@ -927,7 +1030,7 @@ function showReceipt(d, firstEver) {
   if (d.queued) {
     openSheet('<div class="receipt"><div class="stamp wait" aria-hidden="true">⏳</div><h3>Order placed</h3>' +
       '<p class="rbig">' + (d.side === 'buy' ? 'Buy ' + money(d.dollars) : 'Sell ' + (d.all ? 'all your' : shareFmt(d.shares)) + ' shares') + ' of ' + esc(m.name) + '</p>' +
-      '<p>It fills at the next market open (after 9:55 am Eastern), at that day\'s price.' + (d.side === 'buy' ? ' The ' + money(d.dollars) + ' is set aside until then.' : '') + '</p>' +
+      '<p>' + (marketOpen() ? 'It fills after 9:55 am Eastern today, at that moment\'s price.' : 'It fills at the next market open (after 9:55 am Eastern), at that day\'s price.') + (d.side === 'buy' ? ' The ' + money(d.dollars) + ' is set aside until then.' : '') + ' No trading fee.</p>' +
       '<p class="muted small">Changed your mind? Cancel it under Waiting orders in Portfolio.</p>' +
       '<button class="primary" id="rdone">Done</button></div>', 'Order placed');
     beep('queued');
@@ -935,7 +1038,7 @@ function showReceipt(d, firstEver) {
     openSheet('<div class="receipt"><div class="stamp ' + d.side + '" aria-hidden="true">✓</div><h3>' + (d.side === 'buy' ? 'Bought' : 'Sold') + '</h3>' +
       '<p class="rbig"><span id="rsh">0</span> shares of ' + esc(m.name) + '</p>' +
       '<p>at ' + money(d.price) + ' each</p><p class="rtotal" id="rtot">$0.00</p>' +
-      '<div class="kv"><span>Cash now</span><b>' + money(me.cash) + '</b></div>' +
+      '<div class="rkv"><div class="kv"><span>Trading fee</span><b>$0.00</b></div><div class="kv"><span>Cash now</span><b>' + money(me.cash) + '</b></div></div>' +
       '<p class="muted small">Your portfolio: ' + n + ' investment' + (n === 1 ? '' : 's') + ', with companies in ' + secs + ' sector' + (secs === 1 ? '' : 's') + '.' + (secs < 3 && !me.holdings.VOO && !me.holdings.QQQ ? ' Owning 3 or more sectors (or an index fund) spreads your risk.' : '') + '</p>' +
       '<button class="primary" id="rdone">Done</button></div>', d.side === 'buy' ? 'Bought' : 'Sold');
     countUp($('#rsh'), d.shares, v => shareFmt(v));
@@ -976,25 +1079,32 @@ function accountSheet() {
 /* --- portfolio --- */
 function portfolio(p) {
   const q = (S.data && S.data.quotes) || {};
-  let inv = 0, cost = 0, today = 0;
+  let inv = 0, cost = 0;
   const rows = Object.keys(p.holdings || {}).map(t => {
     const h = p.holdings[t], qq = q[t] || {}, price = qq.price || 0, val = h.shares * price;
     inv += val; cost += h.cost;
-    if (ok(qq.prev)) today += h.shares * (price - qq.prev);
     return { t, h, price, val, gain: val - h.cost, q: qq };
   }).sort((a, b) => b.val - a.val);
-  return { rows, inv, cost, total: p.cash + (p.reserved || 0) + inv, today };
+  return { rows, inv, cost, total: r2(p.cash + (p.reserved || 0) + inv) };
+}
+// Today's change: total worth now minus the last saved total before today (or the starting money for a new player).
+// Comparing with a saved total, not yesterday's prices, means shares bought today only count from their purchase price.
+function todayChange(key, total) {
+  const h = (S.data.history || {})[key] || [], d = todayNY();
+  let base = null;
+  h.forEach(p => { if (p[0] < d) base = p[1]; });
+  return r2(total - (base == null ? startCash() : base));
 }
 function portfolioView() {
   if (!S.data) return '<p class="empty"><span class="spin"></span> Loading…</p>';
-  const me = S.data.me, P = portfolio(me), start = startCash(), gain = P.total - start, season = S.data.season || {};
+  const me = S.data.me, P = portfolio(me), start = startCash(), gain = r2(P.total - start), season = S.data.season || {};
   const hist = ((S.data.history || {})[userKey()] || []).slice();
   const ghostHist = season.ghostKey ? (S.data.history || {})[season.ghostKey] || [] : [];
-  const spRet = ok(season.ghost) ? season.ghost / start - 1 : null;
+  const vs = vsMarket(), dayChg = todayChange(userKey(), P.total);
   let html = '<section class="card hero"><div class="muted">Total worth</div><div class="bigprice" id="ptotal">' + money(P.total) + '</div>' +
     '<div>' + chg(sMoney(gain) + ' (' + pct(gain / start) + ')', gain) + ' <span class="muted small">since you started with ' + money0(start) + '</span></div>' +
-    (P.rows.length ? '<div class="small">Today: ' + chg(sMoney(P.today), P.today) + '</div>' : '') +
-    (ok(spRet) ? '<div class="vs ' + (gain / start >= spRet ? 'ahead' : 'behind') + '">' + (gain / start >= spRet ? '🏁 Ahead of' : '🏁 Behind') + ' the S&P 500 (' + pct(spRet) + ' this season)</div>' : '') +
+    (P.rows.length || dayChg ? '<div class="small">Today: ' + chg(sMoney(dayChg), dayChg) + '</div>' : '') +
+    (vs ? '<div class="vs ' + (vs.mine >= vs.sp ? 'ahead' : 'behind') + '">🏁 You ' + pct(vs.mine) + ' · S&P 500 ' + pct(vs.sp) + (vs.lateStart ? ' since you joined' : '') + ': ' + (vs.mine >= vs.sp ? 'you\'re ahead' : 'you\'re behind') + '</div>' : '') +
     lineChart([{ name: 'You', color: '#0f7b5f', points: hist }].concat(ghostHist.length ? [{ name: 'S&P 500', color: GHOST_COLOR, dash: true, points: ghostHist }] : []),
       { base: start, labels: ghostHist.length > 0, label: 'Your total worth over time', empty: 'Your chart starts today and adds a point each day.' }) +
     '<div class="split"><div><span class="muted small">Cash</span><b>' + money(me.cash) + '</b></div><div><span class="muted small">In stocks</span><b>' + money(P.inv) + '</b></div>' +
@@ -1030,7 +1140,7 @@ function badgesHtml() {
   const have = haveBadges(), now = new Set(earnedNow());
   const got = BADGES.filter(b => have[b.id] || now.has(b.id)).length;
   return '<section class="card"><div class="obhead"><h3>Badges</h3><span class="muted small">' + got + ' of ' + BADGES.length + '</span></div><div class="badges">' +
-    BADGES.map(b => { const on = have[b.id] || now.has(b.id); return '<div class="bdg ' + (on ? 'on' : '') + '"><span class="bi" aria-hidden="true">' + (on ? b.icon : '🔒') + '</span><b>' + b.name + '</b><small>' + (on && have[b.id] ? 'Earned ' + fmtDay(have[b.id]) : b.how) + '</small></div>'; }).join('') +
+    BADGES.map(b => { const on = have[b.id] || now.has(b.id); return '<div class="bdg ' + (on ? 'on' : '') + '"><span class="bi" aria-hidden="true">' + b.icon + '</span><b>' + b.name + (on ? '' : '<span class="sr"> (locked)</span>') + '</b><small>' + (on && have[b.id] ? 'Earned ' + fmtDay(have[b.id]) : b.how) + '</small></div>'; }).join('') +
     '</div></section>';
 }
 function diversifyTip(rows, groups, total) {
@@ -1049,10 +1159,11 @@ function weekly(key, value) {
   if (base == null) base = startCash();
   return { gain: value - base, pct: (value - base) / base };
 }
+// Day-to-day swings, counting only days the total moved (days sitting in cash don't make anyone look "steady").
 function dailyVol(key) {
   const h = (S.data.history || {})[key] || [];
-  if (h.length < 6) return null;
-  const rets = []; for (let i = 1; i < h.length; i++) rets.push(h[i][1] / h[i - 1][1] - 1);
+  const rets = []; for (let i = 1; i < h.length; i++) { const r = h[i][1] / h[i - 1][1] - 1; if (Math.abs(r) > 1e-6) rets.push(r); }
+  if (rets.length < 5) return null;
   const mean = rets.reduce((s, x) => s + x, 0) / rets.length;
   return Math.sqrt(rets.reduce((s, x) => s + (x - mean) * (x - mean), 0) / rets.length);
 }
@@ -1104,20 +1215,23 @@ function familyView() {
   if (past.length) html += '<section class="card"><h3>Past champions</h3>' + past.map(s => '<div class="kv"><span>🏆 ' + esc(s.champion) + ' <small class="muted">' + fmtDay(s.started) + ' – ' + fmtDay(s.ended) + '</small></span><b>' + chg(pct(s.ret), s.ret) + (ok(s.sp) ? ' <small class="muted">S&P ' + pct(s.sp) + '</small>' : '') + '</b></div>').join('') + '</section>';
   return html;
 }
+// Awards reward real investing: they need at least 2 players, and gains (not "least bad" losses).
 function awardsHtml(players) {
-  if (players.length < 1) return '';
+  if (players.length < 2) return '';
   const start = startCash(), best = (arr, f) => arr.length ? arr.reduce((a, b) => (f(b) > f(a) ? b : a)) : null;
   const A = [];
   const top = best(players, u => u.value);
-  if (top && Math.abs(top.value - start) >= 0.5) A.push(['🏆', 'Top return', top.name, pct(top.value / start - 1)]);
+  if (top && top.value - start >= 0.5) A.push(['🏆', 'Top return', top.name, pct(top.value / start - 1)]);
   const wk = best(players, u => u.wk.pct);
-  if (wk && Math.abs(wk.wk.gain) >= 0.5) A.push(['⚡', 'Best week', wk.name, pct(wk.wk.pct)]);
-  const steady = players.map(u => ({ u, v: dailyVol(u.key) })).filter(x => x.v != null && x.u.value >= start);
+  if (wk && wk.wk.gain >= 0.5) A.push(['⚡', 'Best week', wk.name, pct(wk.wk.pct)]);
+  const steady = players.map(u => ({ u, v: dailyVol(u.key) })).filter(x => x.v != null && x.u.value > start && investedShare(x.u) >= 0.5);
   if (steady.length) { const s = steady.reduce((a, b) => (b.v < a.v ? b : a)); A.push(['🧘', 'Steadiest climb', s.u.name, 'swings ' + pctU(s.v, 2) + ' a day']); }
-  const div = best(players, u => sectorsHeld(u.holdings).size * 1e9 + u.value);
-  if (div && sectorsHeld(div.holdings).size) A.push(['🌐', 'Most diversified', div.name, sectorsHeld(div.holdings).size + ' sectors']);
+  // Sectors count only at 5% or more of a player's total, so $1 in each sector doesn't win.
+  const nsec = u => sectorsHeld(u.holdings, 0.05, portfolio(u).total).size;
+  const div = best(players, u => nsec(u) * 1e9 + u.value);
+  if (div && nsec(div) >= 2) A.push(['🌐', 'Most diversified', div.name, nsec(div) + ' sectors, 5%+ each']);
   let pick = null;
-  players.forEach(u => portfolio(u).rows.forEach(r => { if (r.h.cost >= 100) { const g = r.gain / r.h.cost; if (!pick || g > pick.g) pick = { u, t: r.t, g }; } }));
+  players.forEach(u => portfolio(u).rows.forEach(r => { if (r.h.cost >= 100) { const g = r.gain / r.h.cost; if (g > 0 && (!pick || g > pick.g)) pick = { u, t: r.t, g }; } }));
   if (pick) A.push(['🎯', 'Best pick', pick.u.name, pick.t + ' ' + pct(pick.g)]);
   const dv = best(players, u => u.div || 0);
   if (dv && dv.div > 0) A.push(['💵', 'Dividend leader', dv.name, money(dv.div)]);
@@ -1157,11 +1271,12 @@ function learnView() {
     '<li><b>Know what you own.</b> Can you explain in one sentence how the company makes money, and why it will make more in five years?</li></ul></section>';
   html += '<section class="card"><h3>Game rules</h3><ul>' +
     '<li>Everyone starts each season with ' + money0(startCash()) + ' of pretend money. The family\'s organizer starts new seasons.</li>' +
-    '<li>Prices are real (Google Finance), delayed up to 20 minutes. You can buy part of a share; the smallest trade is $1; there are no fees.</li>' +
-    '<li><b>When the market is closed</b> (nights, weekends, holidays), orders wait and fill at the next open, after 9:55 am Eastern, at that morning\'s price, like a real broker. Buy orders set the cash aside until then, and you can cancel any time before.</li>' +
-    '<li><b>Shares bought today can be sold starting the next trading day.</b> Since prices are delayed, this keeps anyone from flipping stocks on information the game doesn\'t have yet.</li>' +
-    '<li><b>Dividends:</b> each trading day you receive 1/252 of each company\'s yearly dividend for every share you own, paid in cash.</li>' +
-    '<li><b>The S&P 500 ghost</b> shows what ' + money0(startCash()) + ' in an index fund would be worth since the season began.</li>' +
+    '<li><b>No trading fees.</b> Buying and selling is free, as it is at many real brokers today. You only pay the price of the shares.</li>' +
+    '<li>Prices are real (Google Finance), delayed up to 20 minutes. You can buy part of a share; the smallest trade is $1.</li>' +
+    '<li><b>Trades go through from 9:55 am Eastern</b> until the close (4 pm, or 1 pm on half-days such as Christmas Eve). The market opens at 9:30, but the game\'s delayed prices still show yesterday\'s close until about 9:50. At other times (nights, weekends, holidays) orders wait and fill after 9:55 on the next market day, at that moment\'s price. Buy orders set the cash aside until then, and you can cancel any time before.</li>' +
+    '<li><b>Shares bought today can be sold starting the next trading day, and a stock sold today can be bought back starting the next trading day.</b> Since prices are delayed, this keeps anyone from trading on news the game doesn\'t have yet.</li>' +
+    '<li><b>Dividends:</b> after each trading day you receive 1/252 of each company\'s yearly dividend for every share you own, paid in cash.</li>' +
+    '<li><b>The S&P 500 ghost</b> shows what ' + money0(startCash()) + ' in an index fund (VOO) would be worth since the season began, including its dividends.</li>' +
     '<li>The leaderboard ranks total worth (cash plus stocks) for the season, with a fresh weekly board every Monday. Season awards and badges reward good habits, not just the biggest gains.</li>' +
     '<li>Company numbers come from SEC filings and refresh monthly. Charts and full financial statements come from TradingView.</li></ul>' +
     '<p class="muted small">This is a learning game with pretend money. The ratings are simple rules of thumb, not investment advice.</p></section>';
@@ -1179,6 +1294,14 @@ function registerSW() {
     if (!hadController) return;
     S.updateReady = true;
     maybeReload();
+  });
+  // A game left open on a home screen may never reload by itself: look for a new version whenever it comes back
+  // to the front (at most every 10 minutes).
+  let lastCheck = Date.now();
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState !== 'visible' || Date.now() - lastCheck < 10 * 60000) return;
+    lastCheck = Date.now();
+    navigator.serviceWorker.getRegistration().then(r => r && r.update()).catch(() => { });
   });
 }
 function maybeReload() {

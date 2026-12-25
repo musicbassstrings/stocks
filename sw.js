@@ -1,6 +1,6 @@
 ﻿// Service worker: lets the game open from the home screen and updates itself.
 // Bump CACHE when this file changes.
-const CACHE = 'sg-v2';
+const CACHE = 'sg-v3';
 const FILES = ['./', 'index.html', 'styles.css', 'app.js', 'stocks.js', 'config.js', 'fundamentals.json', 'manifest.webmanifest', 'icon-192.png', 'icon-512.png', 'apple-touch-icon.png'];
 
 self.addEventListener('install', e => {
